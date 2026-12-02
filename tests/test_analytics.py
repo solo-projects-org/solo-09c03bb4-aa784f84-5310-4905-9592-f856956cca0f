@@ -20,6 +20,30 @@ def test_pearson_needs_two_pairs():
     assert pearson([1.0], [2.0]) is None
 
 
+def test_pearson_repeated_decimal_values_are_constant():
+    # Reported case: steam 2.95 everywhere, moisture 6.1 everywhere, three
+    # samples.  Summation rounds, so a variance computed from the mean is not
+    # exactly zero even though every input is the same float.
+    assert pearson([2.95, 2.95, 2.95], [6.1, 6.1, 6.1]) is None
+    assert pearson([2.95, 2.95, 2.95], [6.1, 6.1, 6.2]) is None
+    assert pearson([2.95, 2.96, 2.951], [6.1, 6.1, 6.1]) is None
+
+
+def test_pearson_tiny_but_distinguishable_wobble_is_computed():
+    # One float at the 4th decimal is already distinguishable; values need not
+    # differ by a "large" amount to get a coefficient.
+    result = pearson([2.95, 2.96, 2.951], [6.1, 6.2, 6.11])
+    assert result is not None
+    assert result == pytest.approx(1.0)
+
+
+def test_summarize_repeated_decimal_constant_columns_give_nulls():
+    samples = [(6.1, [2.95, 2.95]) for _ in range(3)]
+    count, correlations = summarize(samples, max_lag=1)
+    assert count == 3
+    assert correlations == [None, None]
+
+
 def test_pearson_constant_column_is_none():
     assert pearson([1, 2, 3], [5, 5, 5]) is None
     assert pearson([5, 5, 5], [1, 2, 3]) is None

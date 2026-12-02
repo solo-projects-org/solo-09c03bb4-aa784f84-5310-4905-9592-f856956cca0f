@@ -12,7 +12,12 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from . import service
 from .db import Store
-from .service import Reading, TrialExists, TrialNotFound
+from .service import (
+    Reading,
+    SummaryRepairFailed,
+    TrialExists,
+    TrialNotFound,
+)
 
 
 class TrialCreate(BaseModel):
@@ -170,6 +175,15 @@ def create_app(store: Store | None = None) -> FastAPI:
             return service.analyze(store, trial_id)
         except TrialNotFound:
             raise HTTPException(status_code=404, detail=f"trial '{trial_id}' not found")
+        except SummaryRepairFailed:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    f"trial '{trial_id}' has an uncorrected legacy summary and "
+                    "the repair failed; the stored readings and summary were "
+                    "left unchanged, retry later"
+                ),
+            )
 
     return app
 

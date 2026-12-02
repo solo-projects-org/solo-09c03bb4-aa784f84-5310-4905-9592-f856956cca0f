@@ -13,7 +13,10 @@ Tables
     moisture value and the steam values for every lag.
 ``trial_summary``
     The materialized summary: shared sample count and the Pearson coefficient
-    per lag.  Analysis queries read only this table.
+    per lag.  Analysis queries read only this table.  ``summary_fixed`` marks
+    summaries produced by the corrected analytics; rows created by older builds
+    are migrated with ``summary_fixed = 0`` and repaired lazily from
+    ``sample_points`` on the first analysis query.
 
 The summary is rebuilt from ``sample_points`` inside the same transaction that
 writes raw readings, so readings and summary always become visible together and
@@ -40,7 +43,8 @@ CREATE TABLE IF NOT EXISTS trial_summary (
     trial_id          TEXT PRIMARY KEY REFERENCES trials(trial_id) ON DELETE CASCADE,
     sample_count      INTEGER NOT NULL,
     correlations_json TEXT NOT NULL,
-    updated_at        TEXT NOT NULL
+    updated_at        TEXT NOT NULL,
+    summary_fixed     INTEGER NOT NULL DEFAULT 0 CHECK (summary_fixed IN (0, 1))
 );
 
 CREATE TABLE IF NOT EXISTS readings (
@@ -94,6 +98,25 @@ class Store:
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._conn.execute("PRAGMA busy_timeout=30000")
             self._conn.executescript(SCHEMA)
+            self._migrate_summary_flag()
+
+    def _migrate_summary_flag(self) -> None:
+        """Add ``summary_fixed`` to summaries created by older builds.
+
+        ``CREATE TABLE IF NOT EXISTS`` cannot add a column to an existing table,
+        so an old data volume needs this explicit migration.  Old rows are
+        marked ``0``: their coefficients came from the buggy constant-column
+        check and must be repaired lazily before they are served again.
+        """
+        columns = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(trial_summary)")
+        }
+        if "summary_fixed" not in columns:
+            self._conn.execute(
+                "ALTER TABLE trial_summary ADD COLUMN summary_fixed "
+                "INTEGER NOT NULL DEFAULT 0 CHECK (summary_fixed IN (0, 1))"
+            )
 
     def close(self) -> None:
         with self._lock:
@@ -133,8 +156,8 @@ class Store:
         )
         conn.execute(
             "INSERT INTO trial_summary "
-            "(trial_id, sample_count, correlations_json, updated_at) "
-            "VALUES (?, 0, ?, ?)",
+            "(trial_id, sample_count, correlations_json, updated_at, summary_fixed) "
+            "VALUES (?, 0, ?, ?, 1)",
             (trial_id, json.dumps([None] * (max_lag + 1)), now),
         )
 
@@ -150,7 +173,7 @@ class Store:
         self, conn: sqlite3.Connection, trial_id: str
     ) -> sqlite3.Row | None:
         return conn.execute(
-            "SELECT sample_count, correlations_json, updated_at "
+            "SELECT sample_count, correlations_json, updated_at, summary_fixed "
             "FROM trial_summary WHERE trial_id = ?",
             (trial_id,),
         ).fetchone()
@@ -242,9 +265,38 @@ class Store:
         sample_count: int,
         correlations: list[float | None],
         now: str,
+        *,
+        fixed: bool = True,
     ) -> None:
         conn.execute(
             "UPDATE trial_summary SET sample_count = ?, correlations_json = ?, "
-            "updated_at = ? WHERE trial_id = ?",
+            "updated_at = ?, summary_fixed = ? WHERE trial_id = ?",
+            (
+                sample_count,
+                json.dumps(correlations),
+                now,
+                1 if fixed else 0,
+                trial_id,
+            ),
+        )
+
+    def update_summary_if_unfixed(
+        self,
+        conn: sqlite3.Connection,
+        trial_id: str,
+        sample_count: int,
+        correlations: list[float | None],
+        now: str,
+    ) -> bool:
+        """Write a repair only if no writer has fixed the summary meanwhile.
+
+        Returns ``True`` when this call updated the row, ``False`` when a
+        concurrent mutation already committed a corrected summary.
+        """
+        cursor = conn.execute(
+            "UPDATE trial_summary SET sample_count = ?, correlations_json = ?, "
+            "updated_at = ?, summary_fixed = 1 "
+            "WHERE trial_id = ? AND summary_fixed = 0",
             (sample_count, json.dumps(correlations), now, trial_id),
         )
+        return cursor.rowcount > 0

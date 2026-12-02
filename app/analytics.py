@@ -14,14 +14,32 @@ import math
 from typing import Iterable, Sequence
 
 
+def _all_equal(values: Sequence[float]) -> bool:
+    """True when every value is numerically identical.
+
+    A constant series must be detected from the values themselves, not from a
+    computed sum of squares.  ``sum()`` rounds (for example three copies of
+    ``2.95`` sum to ``8.849999999999998``), so a mean computed from that sum
+    leaves tiny non-zero centred deltas even when every input is the same
+    float.  Those deltas used to look like a non-zero variance and produced a
+    bogus coefficient (often exactly -1 for two constant columns).
+    """
+    first = values[0]
+    return all(value == first for value in values)
+
+
 def pearson(xs: Sequence[float], ys: Sequence[float]) -> float | None:
     """Pearson r for equal-length non-empty sequences.
 
     Returns ``None`` if there are fewer than two pairs, lengths differ, or
-    either series is constant.  The result is clamped to [-1, 1] and rounded to
-    12 decimals so SQLite round-trips do not wobble the last bits.
+    either series is constant.  A series is constant only when all of its
+    values are exactly equal; genuinely distinguishable small fluctuations are
+    correlated normally.  The result is clamped to [-1, 1] and rounded to 12
+    decimals so SQLite round-trips do not wobble the last bits.
     """
     if len(xs) != len(ys) or len(xs) < 2:
+        return None
+    if _all_equal(xs) or _all_equal(ys):
         return None
     n = len(xs)
     mean_x = sum(xs) / n

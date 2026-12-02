@@ -23,6 +23,20 @@ neighbourhood, so no wider raw scan is required.  The derived ``sample_points``
 table is then refreshed for those candidates and the summary is recomputed from
 it.  All of this happens in one transaction: if anything fails, the previous
 readings and summary stay in force.
+
+Legacy summaries
+----------------
+Summaries written by older builds carry ``summary_fixed = 0``.  Their
+coefficients may come from the buggy constant-column check, so they must not be
+served.  ``analyze`` repairs such a summary lazily, from the trial's own
+existing ``sample_points`` (never from ``readings``): it recomputes the
+coefficients in memory, then commits with a compare-and-swap that only updates
+rows still marked ``summary_fixed = 0``.  If a concurrent backfill/edit on the
+same trial commits first, it sets the flag itself and the late repair result is
+discarded instead of overwriting the newer summary.  If the repair itself fails,
+the query raises: the stored summary and readings are untouched and the next
+query retries.  Once repaired, queries serve the stored summary only, and the
+flag survives a restart because it lives in the database.
 """
 
 from __future__ import annotations
@@ -45,6 +59,10 @@ class TrialNotFound(Exception):
 
 class TrialExists(Exception):
     pass
+
+
+class SummaryRepairFailed(Exception):
+    """An unfixed legacy summary could not be repaired; the query must fail."""
 
 
 @dataclass(frozen=True)
@@ -236,19 +254,12 @@ def apply_readings(
     }
 
 
-def analyze(store: Store, trial_id: str) -> dict[str, Any]:
-    """Read the committed summary only; never touches the raw readings."""
-    with store.snapshot() as conn:
-        trial = store.fetch_trial(conn, trial_id)
-        if trial is None:
-            raise TrialNotFound(trial_id)
-        summary = store.fetch_summary(conn, trial_id)
-    if summary is None:  # defensive: a trial always has a summary row
-        raise TrialNotFound(trial_id)
-    correlations = json.loads(summary["correlations_json"])
+def _summary_payload(
+    trial_id: str, max_lag: int, summary, correlations: list[float | None]
+) -> dict[str, Any]:
     return {
         "trial_id": trial_id,
-        "max_lag": int(trial["max_lag"]),
+        "max_lag": max_lag,
         "sample_count": int(summary["sample_count"]),
         "correlations": [
             {"lag": lag, "pearson": None if value is None else float(value)}
@@ -256,3 +267,89 @@ def analyze(store: Store, trial_id: str) -> dict[str, Any]:
         ],
         "updated_at": summary["updated_at"],
     }
+
+
+def _repair_legacy_summary(store: Store, trial_id: str, max_lag: int) -> dict[str, Any]:
+    """Recompute an unfixed legacy summary from that trial's sample points.
+
+    The raw readings are deliberately not consulted: the stored
+    ``sample_points`` are the trial's own existing derived detail.  Only the
+    coefficient rule is reapplied.  The detail is read in a plain read
+    transaction (WAL readers do not block other writers, so other trials can
+    still be queried and backfilled while a large trial is reconciled), then
+    the result is committed in a short write transaction.  That write is a
+    compare-and-swap on ``summary_fixed = 0``; a concurrent ``apply_readings``
+    on the same trial commits a corrected summary first and this repair then
+    becomes a no-op instead of overwriting it.
+    """
+    try:
+        with store.snapshot() as conn:
+            trial = store.fetch_trial(conn, trial_id)
+            summary = store.fetch_summary(conn, trial_id)
+            if trial is None or summary is None:
+                raise TrialNotFound(trial_id)
+            if int(summary["summary_fixed"]):
+                # Another writer already fixed it; serve the committed row.
+                return _summary_payload(
+                    trial_id,
+                    max_lag,
+                    summary,
+                    json.loads(summary["correlations_json"]),
+                )
+            rows = store.list_sample_points(conn, trial_id)
+            samples = [
+                (row["moisture"], json.loads(row["steam_json"])) for row in rows
+            ]
+        count, correlations = summarize(samples, max_lag)
+
+        now = _now()
+        with store.transaction() as conn:
+            swapped = store.update_summary_if_unfixed(
+                conn, trial_id, count, correlations, now
+            )
+            if swapped:
+                return {
+                    "trial_id": trial_id,
+                    "max_lag": max_lag,
+                    "sample_count": count,
+                    "correlations": [
+                        {"lag": lag, "pearson": value}
+                        for lag, value in enumerate(correlations)
+                    ],
+                    "updated_at": now,
+                }
+            # A concurrent mutation on this trial has already committed a
+            # corrected summary; that one wins and is served instead.
+            current = store.fetch_summary(conn, trial_id)
+            if current is None:
+                raise TrialNotFound(trial_id)
+            return _summary_payload(
+                trial_id,
+                max_lag,
+                current,
+                json.loads(current["correlations_json"]),
+            )
+    except TrialNotFound:
+        raise
+    except Exception as exc:
+        raise SummaryRepairFailed(trial_id) from exc
+
+
+def analyze(store: Store, trial_id: str) -> dict[str, Any]:
+    """Read the committed summary only; never touches the raw readings.
+
+    An unfixed legacy summary is repaired from ``sample_points`` first; a
+    failed repair raises instead of serving the suspect numbers.
+    """
+    with store.snapshot() as conn:
+        trial = store.fetch_trial(conn, trial_id)
+        if trial is None:
+            raise TrialNotFound(trial_id)
+        summary = store.fetch_summary(conn, trial_id)
+    if summary is None:  # defensive: a trial always has a summary row
+        raise TrialNotFound(trial_id)
+    max_lag = int(trial["max_lag"])
+    if not int(summary["summary_fixed"]):
+        return _repair_legacy_summary(store, trial_id, max_lag)
+    correlations = json.loads(summary["correlations_json"])
+    return _summary_payload(trial_id, max_lag, summary, correlations)
